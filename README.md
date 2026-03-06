@@ -1,72 +1,166 @@
-# Programmatic Tool Calling (PTC) Demo
+# Programmatic Tool Calling (PTC) — Comparison Demo
 
-A generic Python implementation of the Programmatic Tool Calling pattern. Instead of relying on a provider-managed sandbox, this demo runs its own local code execution engine — making the pattern portable to any LLM that supports standard tool calling.
+A demo that compares **regular tool calling** vs **Programmatic Tool Calling (PTC)** across multiple agent configurations. PTC has the LLM write a Python script that calls tools internally and prints a compact summary — only that summary enters the context window, drastically reducing token usage.
 
-## How it works
+## The Problem
 
-1. The LLM receives a single `execute_code` tool and a system prompt describing the available functions
-2. The LLM writes Python code that calls those functions to gather and process data
-3. Our local sandbox executes the code with the tool functions injected into the namespace
-4. `stdout` is returned to the LLM as the tool result
-5. The LLM summarizes the findings
+In standard tool calling, the LLM requests tools one at a time. Every raw, verbose API response (receipt URLs, approval chains, merchant metadata, etc.) flows back into the context window. For tasks requiring many tool calls this means:
 
-This is the same pattern as Anthropic's managed PTC — the LLM writes code that orchestrates tool calls, processes results in code, and only the final output reaches the model's context — but without depending on any provider-specific features.
+- **N × LLM round-trips** (high latency)
+- **All raw payloads in context** (high token cost)
+
+## The PTC Solution
+
+The LLM writes a single Python script that:
+1. Calls all necessary tools in a loop
+2. Filters and aggregates the data locally
+3. Prints only a concise summary
+
+Only the printed summary is returned to the LLM — not the raw data.
+
+## Project Structure
+
+```
+ptc/
+├── compare.py                          # Entry point — runs all 4 agents and prints comparison
+├── mock_api.py                         # Simulated corporate HR/expense API (verbose responses)
+├── mock_api_source.py                  # Source string of mock API for Daytona sandbox injection
+├── metrics.py                          # Token/latency metrics collection
+├── requirements.txt                    # Top-level dependency (anthropic SDK)
+├── agent-no-ptc/
+│   ├── regular_agent.py                # LangChain agent with direct tool calls (baseline)
+│   └── requirements.txt
+├── langchain-agent-ptc/
+│   ├── ptc_agent.py                    # LangChain PTC agent (local exec or Daytona sandbox)
+│   └── requirements.txt
+└── openai-raw-agent-ptc/
+    └── ptc_harness.py                  # Framework-free PTC harness using OpenAI-compatible API
+```
+
+## Agents Compared
+
+| # | Agent | Framework | How tools run | Description |
+|---|-------|-----------|---------------|-------------|
+| 1 | **Regular (no PTC)** | LangChain | Direct tool calls | Baseline — every verbose API response enters the LLM context |
+| 2 | **PTC Local** | LangChain | Local `exec()` | LLM writes Python; executed locally with mock APIs injected |
+| 3 | **PTC Daytona** | LangChain | Remote Daytona sandbox | Same as above but code runs in a remote Daytona sandbox |
+| 4 | **PTC Raw (OpenAI API)** | None (raw API) | Local `exec()` | Framework-free harness using OpenAI-compatible chat completions |
+
+## Prerequisites
+
+- Python 3.12+
+- API keys for the services you want to test
 
 ## Setup
 
+### 1. Install dependencies
+
 ```bash
+# Core dependencies
 pip install -r requirements.txt
-export ANTHROPIC_API_KEY=your-key-here
+
+# LangChain agents (regular + PTC local/Daytona)
+pip install -r langchain-agent-ptc/requirements.txt
+
+# OpenAI raw agent (agent 4)
+pip install openai
 ```
 
-## Run
+### 2. Set environment variables
 
 ```bash
-python main.py
+# Required for agents 1–3 (LangChain + Anthropic)
+export ANTHROPIC_API_KEY=your-anthropic-key
+
+# Required for agent 4 (OpenAI raw PTC)
+export OPENAI_API_KEY=your-openai-key
+
+# Required only for agent 3 (Daytona sandbox)
+export DAYTONA_API_KEY=your-daytona-key
 ```
 
-## Run tests
+## Running
+
+### Run the full comparison (all 4 agents)
 
 ```bash
-pytest test_tools.py test_sandbox.py -v
+python compare.py
 ```
 
-## What to expect
+This runs all four agents against the same prompt, prints per-agent metrics, and shows a side-by-side comparison table of API round-trips, token usage, and wall-clock time.
 
-```
-User: Query sales data for the West, East, and Central regions, ...
+### Run individual agents
 
---- API call #1 ---
-[Code Execution]
-regions = ["West", "East", "Central"]
-totals = {}
-for region in regions:
-    rows = query_database(f"SELECT * FROM sales WHERE region = '{region}'")
-    totals[region] = sum(r['revenue'] for r in rows)
-...
+```python
+# Regular agent (no PTC)
+from agent_no_ptc.regular_agent import run
+result = run("Your prompt here")
+result.print_summary()
 
-[stdout]
-Highest revenue: West with $571,000
-  West: $571,000
-  East: $434,000
-  Central: $376,000
+# PTC agent — local execution
+from langchain_agent_ptc.ptc_agent import run
+result = run("Your prompt here", sandbox=False)
+result.print_summary()
 
---- API call #2 ---
-Claude: The West region had the highest total revenue at $571,000...
-
-Done.
+# PTC agent — Daytona sandbox
+from langchain_agent_ptc.ptc_agent import run
+result = run("Your prompt here", sandbox=True)
+result.print_summary()
 ```
 
-Claude writes one piece of code that queries all three regions, aggregates the results, and prints a summary. Only that summary comes back to Claude's context — not the raw data from each query.
+## Default Test Prompt
 
-## Files
+The comparison runs this prompt:
 
-| File | Purpose |
-|------|---------|
-| `main.py` | Entry point — agentic loop with standard tool calling |
-| `sandbox.py` | Local Python code execution engine |
-| `tools.py` | Mock tool implementations (database, weather) |
-| `test_sandbox.py` | Sandbox tests |
-| `test_tools.py` | Tool tests |
-| `requirements.txt` | Dependencies |
-| `.env.example` | API key template |
+> *"Which engineering department employees exceeded their Q3 travel budget? For each employee, get their expense records for Q3, sum up only the travel-category expenses, compare against their budget, and give me a summary showing each employee's name, travel spend, budget, and whether they are over or under."*
+
+This exercises 6 employees × 3 API calls each = 18 tool invocations, making the token savings from PTC clearly visible.
+
+## Expected Output
+
+The comparison table will show something like:
+
+```
+══════════════════════════════════════════════════════════════════════════════════════════
+  COMPARISON
+══════════════════════════════════════════════════════════════════════════════════════════
+
+  Metric                 Regular Tool Calling   PTC (Local)   PTC (Daytona)   PTC Raw (OpenAI API)
+  ──────────────────────────────────────────────────────────────────────────────────────
+  API round-trips                          14             2               2                      2
+  Total input tokens                  95,000        12,000          12,000                 11,000
+  ...
+
+  Input token savings        —           87%           87%                88%
+```
+
+PTC agents typically achieve **~85–90% input token reduction** and complete in **2 API round-trips** vs 10+ for the regular agent.
+
+## How It Works Under the Hood
+
+### Regular Agent (baseline)
+```
+User → LLM → get_employees() → LLM → get_expenses(ENG001) → LLM → get_budget(ENG001) → LLM → ...
+                                       ↑ verbose JSON in context for every call
+```
+
+### PTC Agent
+```
+User → LLM → execute_code("""
+    employees = get_employees('engineering')
+    for emp in employees:
+        expenses = get_expenses(emp['id'], 'Q3')
+        budget = get_budget(emp['id'])
+        travel = sum(e['amount'] for e in expenses if e['category'] == 'travel')
+        print(f"{emp['name']}: ${travel:.2f} / ${budget['travel_budget']}")
+""") → LLM → final summary
+       ↑ only the printed summary enters context
+```
+
+## Mock API
+
+The mock API (`mock_api.py`) simulates a corporate HR system with intentionally verbose responses. Each expense record includes 15+ fields (receipt URLs, approval chains, merchant metadata, project codes, etc.) to demonstrate the token-consumption problem PTC solves.
+
+## Model
+
+All LangChain agents use `claude-sonnet-4-6` by default. The raw OpenAI agent uses `gpt-4.1-mini`. You can change these in `regular_agent.py`, `ptc_agent.py`, and `compare.py`.
